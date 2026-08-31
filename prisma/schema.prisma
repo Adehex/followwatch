@@ -1,0 +1,143 @@
+// FollowWatch database schema.
+//
+// Design notes:
+// - OAuth tokens are stored encrypted (see lib/auth/crypto.ts) and are never
+//   sent to the client. Columns are named *Encrypted to make that explicit.
+// - Follower identity is keyed by xUserId (X's numeric user id), which is
+//   stable even if a person changes their @username.
+// - FollowerSnapshot + SnapshotFollower model a point-in-time membership set,
+//   which is what the unfollow-detection algorithm diffs between.
+// - FollowerEvent is the durable, user-facing record ("who unfollowed you
+//   and roughly when") derived from comparing two snapshots.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id               String   @id @default(cuid())
+  xUserId          String   @unique
+  username         String
+  displayName      String
+  profileImageUrl  String?
+
+  // Encrypted at rest (AES-256-GCM). Never exposed to the frontend.
+  accessTokenEncrypted  String
+  refreshTokenEncrypted String?
+  tokenExpiresAt        DateTime?
+
+  lastSyncAt    DateTime?
+  nextSyncAt    DateTime?
+  syncStatus    SyncStatus @default(IDLE)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  snapshots FollowerSnapshot[]
+  events    FollowerEvent[]
+  followers UserFollower[]
+
+  @@index([nextSyncAt])
+}
+
+// A follower/following profile as observed via the X API. Shared across
+// users in case two FollowWatch accounts overlap in audience — profile data
+// itself isn't secret, only the relationship-to-a-user is.
+model Follower {
+  id              String   @id @default(cuid())
+  xUserId         String   @unique
+  username        String
+  displayName     String
+  profileImageUrl String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  snapshotEntries SnapshotFollower[]
+  events          FollowerEvent[]
+  relationships   UserFollower[]
+}
+
+// Current known relationship between a User and a Follower, kept up to date
+// on every sync so the /relationships page doesn't need to replay history.
+model UserFollower {
+  id         String   @id @default(cuid())
+  userId     String
+  followerId String
+
+  theyFollowYou Boolean @default(false)
+  youFollowThem Boolean @default(false)
+
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  follower Follower @relation(fields: [followerId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, followerId])
+  @@index([userId, theyFollowYou])
+  @@index([userId, youFollowThem])
+}
+
+model FollowerSnapshot {
+  id             String   @id @default(cuid())
+  userId         String
+  capturedAt     DateTime @default(now())
+  followerCount  Int
+
+  user    User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  members SnapshotFollower[]
+
+  @@index([userId, capturedAt])
+}
+
+model SnapshotFollower {
+  id         String @id @default(cuid())
+  snapshotId String
+  followerId String
+
+  snapshot FollowerSnapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  follower Follower         @relation(fields: [followerId], references: [id], onDelete: Cascade)
+
+  @@unique([snapshotId, followerId])
+  @@index([followerId])
+}
+
+enum FollowerEventType {
+  FOLLOW
+  UNFOLLOW
+}
+
+model FollowerEvent {
+  id         String            @id @default(cuid())
+  userId     String
+  followerId String
+  type       FollowerEventType
+
+  // detectedAt: when our sync noticed the change (i.e. now).
+  // firstSeenAt / lastSeenAt: the snapshot window the change fell inside,
+  // so the UI can honestly say "unfollowed between Aug 28 and Aug 29"
+  // instead of claiming a precise moment we don't actually know.
+  detectedAt  DateTime @default(now())
+  firstSeenAt DateTime
+  lastSeenAt  DateTime
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  follower Follower @relation(fields: [followerId], references: [id], onDelete: Cascade)
+
+  // Prevents duplicate events if the same transition is detected twice
+  // (e.g. a retried sync re-comparing the same pair of snapshots).
+  @@unique([userId, followerId, type, lastSeenAt])
+  @@index([userId, type, detectedAt])
+}
+
+enum SyncStatus {
+  IDLE
+  SYNCING
+  ERROR
+}
